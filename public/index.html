@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FB Multi-Cookie Report Tool</title>
+<style>
+  *{box-sizing:border-box} body{margin:0;font-family:system-ui,sans-serif;background:#0f1115;color:#e8eaed}
+  .wrap{max-width:880px;margin:0 auto;padding:18px 14px 40px}
+  h1{font-size:22px;margin:6px 0 4px} .sub{color:#9aa0a6;font-size:13px;margin-bottom:12px}
+  .warn{background:#3a2b00;border:1px solid #a88400;color:#ffe08a;border-radius:10px;padding:10px 12px;font-size:13px;line-height:1.5;margin-bottom:14px}
+  label{display:block;font-size:13px;color:#bdc1c6;margin:14px 0 5px;font-weight:600}
+  textarea,input,select{width:100%;background:#1a1d24;color:#e8eaed;border:1px solid #3c4048;border-radius:10px;padding:10px;font-size:14px}
+  textarea{min-height:130px;resize:vertical;font-family:ui-monospace,monospace;font-size:12px}
+  .row{display:grid;grid-template-columns:1fr 1fr;gap:12px} @media(max-width:640px){.row{grid-template-columns:1fr}}
+  .btns{display:flex;gap:10px;flex-wrap:wrap;margin-top:16px}
+  button{border:0;border-radius:10px;padding:12px 16px;font-size:14px;font-weight:700;cursor:pointer;background:#2f6fed;color:#fff}
+  button.secondary{background:#3c4048;color:#e8eaed} button.danger{background:#8a2be2;background:#6c1d9e}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  .chips{display:flex;gap:8px;flex-wrap:wrap;margin-top:16px}
+  .chip{background:#1a1d24;border:1px solid #3c4048;border-radius:999px;padding:6px 12px;font-size:13px}
+  .chip b{color:#8ab4f8}
+  #log{background:#000;border:1px solid #3c4048;border-radius:10px;padding:12px;height:330px;overflow:auto;font-family:ui-monospace,monospace;font-size:12px;line-height:1.6;white-space:pre-wrap;margin-top:10px}
+  .ok{color:#7dd87d}.fail{color:#ff8a80}.hint{color:#80868b;font-size:12px;margin-top:4px;line-height:1.5}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>FB Multi-Cookie Report Tool</h1>
+  <div class="sub">Report one target ID using many cookies in a single run.</div>
+
+  <div class="warn">⚠️ Cookies are kept in memory only for the duration of a job — the server never saves them to disk, and they are never printed to the logs.
+  Use only your own/legal cookies. Fake/mass reports can get your cookie accounts checkpointed or banned by Facebook.
+  On Render, keep it public and set <code>TOOL_PASSWORD</code> in the environment.</div>
+
+  <label>Tool Password (only if the server has TOOL_PASSWORD set)</label>
+  <input id="pw" type="password" placeholder="optional">
+
+  <label>1) Cookies — one cookie per line (c_user=...; xs=...; ...) or paste a full cookie header</label>
+  <textarea id="cookies" placeholder="c_user=100012345; xs=32%3A...; datr=...&#10;c_user=100098765; xs=32%3A...; datr=..."></textarea>
+  <div class="hint">.txt files also work (one cookie per line): <input id="file" type="file" accept=".txt" style="width:auto;margin-top:4px"></div>
+
+  <div class="row">
+    <div>
+      <label>2) Target ID / Facebook profile URL</label>
+      <input id="target" placeholder="e.g. 1000999888777 or https://www.facebook.com/profile.php?id=1000999888777">
+    </div>
+    <div>
+      <label>Target UID (if numeric, it becomes the target)</label>
+      <input id="uid" placeholder="1000999888777">
+    </div>
+    <div>
+      <label>Report reason</label>
+      <select id="reason">
+        <option value="fake_profile">Fake account / profile</option>
+        <option value="spam">Spam / scam</option>
+        <option value="harassment">Harassment / bullying</option>
+        <option value="hate_speech">Hate speech</option>
+        <option value="violence">Violence</option>
+        <option value="nudity">Nudity / sexual</option>
+        <option value="misleading">False information</option>
+        <option value="other">Other</option>
+      </select>
+    </div>
+  </div>
+
+  <div class="row">
+    <div>
+      <label>How many cookies to process at once (concurrency, 1-20)</label>
+      <input id="conc" type="number" min="1" max="20" value="5">
+    </div>
+    <div>
+      <label>GraphQL doc_id (optional — empty = legacy ajax adapter is tried)</label>
+      <input id="docid" placeholder="Fresh doc_id from DevTools Network">
+    </div>
+  </div>
+
+  <div class="btns">
+    <button id="btnCheck" class="secondary">1. Login Check Cookies</button>
+    <button id="btnReport">2. Start Report</button>
+    <button id="btnStop" class="danger" disabled>Stop</button>
+    <button id="btnClear" class="secondary">Clear Cookies</button>
+  </div>
+
+  <div class="chips">
+    <span class="chip">Total <b id="cTotal">0</b></span>
+    <span class="chip">Valid <b id="cValid">0</b></span>
+    <span class="chip">Report OK <b id="cOk">0</b></span>
+    <span class="chip">Fail <b id="cFail">0</b></span>
+    <span class="chip">Status <b id="cStatus">idle</b></span>
+  </div>
+
+  <label>Live Log</label>
+  <div id="log">Log will appear here...</div>
+  <div id="reportResult" class="warn" style="display:none">Report results will appear here</div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const logEl = $("log");
+let pollTimer = null, seenLogs = 0, reportDone = false, resultBox = $("reportResult");
+let currentJobId = null;
+
+function setStopEnabled(v){ $("btnStop").disabled = !v; }
+setStopEnabled(false);
+
+function showReportResult(html){
+  if(!resultBox) return;
+  resultBox.style.display = "block";
+  resultBox.innerHTML = html;
+}
+
+function targetIdFromTarget(target){
+  const m = String(target||"").match(/id=(\d{5,})/);
+  return m ? m[1] : (String(target||"").match(/^\d{5,}$/)[0] || "");
+}
+
+function escapeHtml(s){
+  return String(s||"").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+
+function renderJobSummary(job){
+  const rows = (job.results || []).map(r =>
+    `<tr><td>${escapeHtml(r.index ?? "")}</td><td>${escapeHtml(r.cUserMasked ?? "")}</td><td>${escapeHtml(r.check ?? "")}</td><td>${escapeHtml(r.report ?? "")}</td><td>${escapeHtml(r.reportMessage || r.message || "")}</td></tr>`);
+  const html = `<h3>Report summary — target ${escapeHtml(job.target)}</h3>
+<table style="border-collapse:collapse;width:100%">
+<tr><th>#</th><th>UID (masked)</th><th>Login check</th><th>Report</th><th>Message</th></tr>
+${rows.join("")}
+</table>`;
+  showReportResult(html);
+}
+
+async function api(path, opts){
+  return fetch(path, opts);
+}
+
+function log(msg, cls){
+  const div = document.createElement("div");
+  if(cls) div.className = cls;
+  div.textContent = msg;
+  logEl.appendChild(div);
+  logEl.scrollTop = logEl.scrollHeight;
+}
+function headers(){
+  const pw = $("pw").value.trim();
+  sessionStorage.setItem("fbtool_pw", pw);
+  return { "Content-Type":"application/json", ...(pw ? { "X-Tool-Password": pw } : {}) };
+}
+$("pw").value = sessionStorage.getItem("fbtool_pw") || "";
+$("file").addEventListener("change", async e => {
+  const f = e.target.files[0]; if(!f) return;
+  $("cookies").value = await f.text();
+  log(`File loaded: ${f.name}`);
+});
+$("btnClear").addEventListener("click", () => { $("cookies").value = ""; log("Cookies cleared."); });
+
+function setBusy(b){ $("btnCheck").disabled = b; $("btnReport").disabled = b; }
+
+$("btnCheck").addEventListener("click", async () => {
+  const cookiesText = $("cookies").value.trim();
+  if(!cookiesText) return alert("Paste at least one cookie (one per line).");
+  setBusy(true); $("cStatus").textContent = "checking...";
+  log("— Login check shuru —");
+  try{
+    const r = await fetch("/api/check", { method:"POST", headers:headers(), body: JSON.stringify({ cookiesText, concurrency: $("conc").value }) });
+    const j = await r.json();
+    if(!j.ok) throw new Error(j.error || "error");
+    $("cTotal").textContent = j.total; $("cValid").textContent = j.valid; $("cStatus").textContent = "check done";
+    j.results.forEach(x => log(`#${x.index} [${x.cUserMasked||"?"}] ${x.status.toUpperCase()} ${x.name?"| "+x.name:""} — ${x.message}`, x.valid?"ok":"fail"));
+    log(`Check khatam: ${j.valid}/${j.total} valid cookies.`, j.valid?"ok":"fail");
+  }catch(e){ log("Error: "+e.message,"fail"); }
+  setBusy(false);
+});
+
+$("btnReport").addEventListener("click", async () => {
+  const cookiesText = $("cookies").value.trim();
+  const uid = $("uid").value.trim();
+  let target = $("target").value.trim();
+  if(/^\d{5,}$/.test(uid)) target = uid;
+  if(!cookiesText) return alert("Paste at least one cookie (one per line).");
+  if(!target) return alert("Enter the target ID/URL (or Target UID).");
+  if(!confirm("Proceed? The job will report the target using the valid cookies. Bad reports can get your accounts banned.")) return;
+  setBusy(true); logEl.textContent = ""; seenLogs = 0;
+  $("cStatus").textContent = "job running...";
+  try{
+    const r = await fetch("/api/report", { method:"POST", headers:headers(), body: JSON.stringify({
+      cookiesText, target, reason:$("reason").value, concurrency:$("conc").value, checkFirst:true, docId:$("docid").value.trim()
+    })});
+    const j = await r.json();
+    if(!j.ok) throw new Error(j.error || "error");
+    $("cTotal").textContent = j.total;
+    log(`Job start: ${j.jobId} | target=${j.target} | total cookies=${j.total}`);
+    currentJobId = j.jobId;
+    setStopEnabled(true);
+    clearInterval(pollTimer);
+    pollTimer = setInterval(async () => {
+      try{
+        const jr = await fetch(`/api/jobs/${j.jobId}?since=${seenLogs}`, { headers: headers() });
+        const jj = await jr.json();
+        if(!jj.ok) throw new Error(jj.error);
+        (jj.logs||[]).forEach(l => {
+          log(l.msg, /REPORT OK|Login OK/.test(l.msg) ? "ok" : (/FAIL|invalid|checkpoint|ERROR/i.test(l.msg) ? "fail" : ""));
+        });
+        seenLogs = jj.logCount;
+        $("cValid").textContent = jj.job.valid; $("cOk").textContent = jj.job.reported; $("cFail").textContent = jj.job.failed;
+        $("cStatus").textContent = jj.job.status;
+        if(jj.job.status === "done" || jj.job.status === "failed"){
+          clearInterval(pollTimer); setBusy(false); setStopEnabled(false);
+          log(`— Khatam. Valid: ${jj.job.valid}, Report OK: ${jj.job.reported}, Fail: ${jj.job.failed} —`);
+          renderJobSummary(jj.job);
+        }
+      }catch(e){ clearInterval(pollTimer); setBusy(false); log("Poll error: "+e.message,"fail"); }
+    }, 1500);
+  }catch(e){ log("Error: "+e.message,"fail"); setBusy(false); }
+});
+$("btnStop").addEventListener("click", async () => {
+  if(!currentJobId) return;
+  let stopRes = null;
+  try{
+    const r = await fetch(`/api/jobs/${currentJobId}/stop`, { method:"POST", headers: headers() });
+    stopRes = await r.json();
+    if(!stopRes.ok) throw new Error(stopRes.error || "stop failed");
+    log("Stop request sent — job will stop.");
+  }catch(e){ log("Stop error: "+e.message,"fail"); }
+  clearInterval(pollTimer); pollTimer = null;
+  setBusy(false);
+  setStopEnabled(false);
+  $("cStatus").textContent = (stopRes && stopRes.status) ? stopRes.status : "stopped";
+  log("Polling stopped.");
+});
+</script>
+</body>
+</html>
